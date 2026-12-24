@@ -57,7 +57,7 @@ Run `TIDAL_KILLS=2000 cargo test --locked --release --test crash` in a POSIX she
 
 ## Limits and roadmap
 
-Development build. Use disposable data. Flush is explicit and synchronous. Four L0 files trigger a background merge with L1. The worker materializes the merged data in memory and rewrites all of L1. Each table holds its own file handle and cache. Batch and table index sizes are bounded. The live explorer remains pending. See [storage details](docs/storage.md) and [security notes](SECURITY.md).
+Development build. Use disposable data. Flush is explicit and synchronous. Four L0 files trigger a background merge with L1. The worker materializes the merged data in memory and rewrites all of L1. Each table holds its own file handle and cache. Batch and table index sizes are bounded. The local explorer uses synthetic data. See [storage details](docs/storage.md) and [security notes](SECURITY.md).
 
 Use `db.scan(start, end)?` for a bounded range on the current view. For repeated queries against one fixed sequence, take a snapshot once. The [SQLite comparison](benchmarks/README.md) includes both paths and the complete workload.
 
@@ -74,3 +74,9 @@ fn main() -> std::io::Result<()> {
 ```
 
 ID 0 writes the original TIDAL001 format. ID 1 enables run-length coding in TIDAL002 with a raw fallback when compression would expand a block. Current readers support both versions. Older readers cannot open TIDAL002. Register a custom `BlockCodec` with a unique stable ID on every open if your files use it. The writer checks round trips before storing compressed data. Missing codecs return an error when a compressed block is read.
+
+### Live storage explorer
+
+Run `cargo run --release --locked -- --debug` and open http://127.0.0.1:7878. Pick a workload and press Run or Step. Each step issues 128 operations on 8-byte keys and 128-byte values. Sequential and random split reads and writes evenly. Read-heavy writes 8 keys and write-heavy writes 120. Automatic flush happens at the end of a step with at least 256 accumulated writes. Try Flush and Compact manually to see how the counters change.
+
+Only run locally. The single-client debug listener creates a fresh synthetic database under the OS temporary directory (tidal-PID-timestamp). Stopping with Ctrl+C leaves that temporary directory for OS cleanup. No existing database path is accepted. After a release build, run `node web/smoke.mjs` with Node 24 to check controls and origin enforcement.

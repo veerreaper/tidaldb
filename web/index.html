@@ -1,0 +1,60 @@
+<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width, initial-scale=1"><title>TidalDB · Live explorer</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0b1117;color:#ecf6f7;font:16px system-ui}main{max-width:1060px;margin:auto;padding:5vw 4vw}h1{font:600 clamp(36px,6vw,68px) Georgia;margin:24px 0}small,label,summary{color:#acc0cc}header,nav,.track,#metrics{display:flex;gap:12px;align-items:center;flex-wrap:wrap}header{justify-content:space-between;color:#63e0c6;letter-spacing:2px;font:14px monospace}section,article{border:1px solid #273744;background:#101a24;padding:24px;border-radius:16px;margin:20px 0}button,select{background:#203342;color:inherit;border:none;border-radius:9px;padding:14px;font:inherit;cursor:pointer}button:hover{background:#35505e}#play{background:#63e0c6;color:#071c22;font-weight:bold;min-width:100px}#metrics article{flex:1;margin:0;padding:16px;min-width:138px}strong{display:block;font:26px monospace;margin-top:12px}.track{height:56px;background:#081017;flex-wrap:nowrap;border-radius:8px;overflow:hidden;gap:0;margin:10px 0 24px}.track div{border-right:2px solid #0b1117;height:100%;transition:width .4s;background:#63e0c6;color:#05181a;text-align:center;line-height:56px;overflow:hidden;white-space:nowrap}.new{animation:drop .55s ease-out}@keyframes drop{from{transform:translateY(-100%);opacity:0}}@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}summary{cursor:pointer}p{line-height:1.6}
+</style><main><header>TIDALDB / 01 <small>LOCAL · SYNTHETIC DATA</small></header>
+<h1>Storage explorer</h1>
+<nav><select aria-label="Workload" id=work><option>sequential</option><option>random</option><option>read-heavy</option><option>write-heavy</option></select><button id=play>▶ Run</button><button id=step>Step</button><button id=flush>Flush</button><button id=compact>Compact</button></nav>
+<p id=statusLine role=status>Connecting to engine…</p><section>
+<label id=memLabel>Memtable</label><div class=track><div id=mem></div></div>
+<label id=l0>Level 0</label><div class=track id=t0></div>
+<label id=l1>Level 1</label><div class=track id=t1></div>
+<small>Brighter files are newer. Both levels share a byte scale. Four level 0 files start a merge.</small></section>
+<div id=metrics></div>
+<details><summary>About these measurements</summary><p>Cumulative writes include WAL and table output. Read cost counts block probes per point lookup, including cache hits. Space compares active tables and log with live data. Bloom errors count false positives among absent-key probes. A dash means no samples.</p></details></main>
+<script>
+const el=id=>document.getElementById(id)
+let running=false,busy=false,poll=true,seen=new Set()
+function draw(d){
+el('statusLine').textContent='Batch '+d.seq+'  ·  '+d.merges+' merges  ·  '+(d.merging?'Compacting…':running?'Running':'Paused')
+el('memLabel').textContent='Memtable   /   '+d.keys+' keys   ·   '+d.pending+' of 256 writes'
+el('mem').style.width=d.pending/2.56+'%'
+const groups=[0,1].map(i=>d.tables.filter(t=>t[0]===i))
+const totals=groups.map(g=>g.reduce((n,t)=>n+t[2],0))
+groups.forEach((g,i)=>{
+el('l'+i).textContent='Level '+i+'   /   '+g.length+' files   ·   '+totals[i].toLocaleString()+' B'
+el('t'+i).replaceChildren(...g.map(([level,seq,size])=>{
+const b=document.createElement('div')
+b.style.width=100*size/Math.max(...totals)+'%'
+b.style.background='hsl(169 65% '+Math.max(35,72-(d.seq-seq))+'%)'
+b.title='Batch '+seq+' · '+size+' bytes'
+b.textContent='#'+seq
+if(!seen.has(level+'-'+seq))b.className='new'
+return b
+}))
+})
+seen=new Set(d.tables.map(t=>t[0]+'-'+t[1]))
+el('metrics').replaceChildren(...d.stats.map(([a,b],i)=>{
+const card=document.createElement('article'),v=document.createElement('strong')
+card.textContent=['Write amp','Read amp','Space amp','Cache hits','Bloom FPR'][i]
+v.textContent=b?(a/b*(i>2?100:1)).toFixed(2)+(i>2?'%':'×'):'—'
+card.append(v);return card
+}))
+poll=d.merging
+}
+function toggle(on){running=on;el('play').textContent=on?'Ⅱ Pause':'▶ Run'}
+async function request(op){
+if(busy)return
+busy=true
+try{
+const r=await fetch('/'+op,op==='state'?{}:{method:'POST',headers:{'X-Demo':'1'}})
+if(!r.ok)throw Error()
+draw(await r.json())
+}catch{toggle(false);poll=false;el('statusLine').textContent='Connection failed. Check the engine and reload.'}
+finally{busy=false}
+}
+el('play').onclick=()=>{toggle(!running);request('state')}
+el('step').onclick=()=>request(el('work').value)
+for(const op of ['flush','compact'])el(op).onclick=()=>request(op)
+setInterval(()=>{if(running||poll)request(running?el('work').value:'state')},650)
+request('state')
+</script></html>

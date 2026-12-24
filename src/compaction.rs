@@ -85,6 +85,8 @@ impl Db {
         let output = worker
             .join()
             .map_err(|_| io::Error::other("merge worker panicked"))??;
+        self.metrics.written_bytes += output.path.metadata()?.len();
+        self.metrics.merges += 1;
         let count = self.tables.partition_point(|t| t.seq <= output.seq);
         let old = self.tables.splice(..count, [output]).collect();
         retire(old)

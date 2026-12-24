@@ -23,6 +23,7 @@ pub enum SyncPolicy {
     Os,
 }
 pub struct Db {
+    metrics: Metrics,
     codecs: Codecs,
     root: PathBuf,
     wal: File,
@@ -33,6 +34,26 @@ pub struct Db {
     pending: usize,
     failed: bool,
     worker: Option<std::thread::JoinHandle<io::Result<Table>>>,
+}
+/// Counters since open. Read counters cover point queries only.
+#[derive(Default, Clone, Debug)]
+pub struct Metrics {
+    pub reads: u64,
+    pub blocks: u64,
+    pub hits: u64,
+    pub negatives: u64,
+    pub false_positives: u64,
+    pub logical_bytes: u64,
+    pub written_bytes: u64,
+    pub merges: u64,
+}
+pub struct Layout {
+    pub metrics: Metrics,
+    pub sequence: u64,
+    pub memory_keys: usize,
+    pub wal_bytes: u64,
+    pub merging: bool,
+    pub tables: Vec<(u8, u64, u64)>,
 }
 pub struct Snapshot {
     pub sequence: u64,
@@ -47,6 +68,25 @@ impl Snapshot {
     }
 }
 impl Db {
+    pub fn layout(&self) -> io::Result<Layout> {
+        self.healthy()?;
+        let mut tables = vec![];
+        for t in &self.tables {
+            tables.push((
+                u8::from(compaction::level_one(t)),
+                t.seq,
+                t.path.metadata()?.len(),
+            ));
+        }
+        Ok(Layout {
+            metrics: self.metrics.clone(),
+            sequence: self.seq,
+            memory_keys: self.mem.iter().count(),
+            wal_bytes: self.wal.metadata()?.len(),
+            merging: self.worker.is_some(),
+            tables,
+        })
+    }
     pub fn open(path: impl AsRef<Path>, policy: SyncPolicy) -> io::Result<Self> {
         Self::open_with_codecs(path, policy, Codecs::default())
     }
@@ -116,6 +156,7 @@ impl Db {
             pending: 0,
             failed: false,
             worker: None,
+            metrics: Metrics::default(),
             codecs,
         })
     }
@@ -151,7 +192,9 @@ impl Db {
             self.wal.sync_all()?;
             self.pending = 0;
         }
+        self.metrics.written_bytes += record.len() as u64;
         for row in batch {
+            self.metrics.logical_bytes += (row.0.len() + row.1.as_ref().map_or(0, Vec::len)) as u64;
             self.mem.insert(row)
         }
         self.seq = id;
@@ -166,11 +209,12 @@ impl Db {
     }
     pub fn get(&mut self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
         self.healthy()?;
+        self.metrics.reads += 1;
         if let Some(v) = self.mem.get(key) {
             return Ok(v.clone());
         }
         for table in self.tables.iter_mut().rev() {
-            if let Some(v) = table.get(key)? {
+            if let Some(v) = table.get(key, &mut self.metrics)? {
                 return Ok(v);
             }
         }
@@ -218,6 +262,7 @@ impl Db {
         self.failed = true;
         Table::write_table(&path, self.seq, &entries, false, &self.codecs)?;
         self.tables.push(Table::open(&path, &self.codecs)?);
+        self.metrics.written_bytes += path.metadata()?.len();
         self.wal.set_len(0)?;
         self.wal.rewind()?;
         self.wal.sync_all()?;

@@ -155,19 +155,31 @@ impl Table {
         self.cache.truncate(8);
         Ok(&self.cache[0].1)
     }
-    pub fn get(&mut self, key: &[u8]) -> io::Result<Option<Option<Vec<u8>>>> {
+    pub fn get(
+        &mut self,
+        key: &[u8],
+        stats: &mut crate::Metrics,
+    ) -> io::Result<Option<Option<Vec<u8>>>> {
         if positions(key).any(|p| self.filter[p / 8] & (1 << (p % 8)) == 0) {
+            stats.negatives += 1;
             return Ok(None);
         }
         let i = self.index.partition_point(|r| r.0.as_slice() <= key);
         if i == 0 {
+            stats.false_positives += 1;
             return Ok(None);
         }
+        stats.blocks += 1;
+        stats.hits += u64::from(self.cache.iter().any(|r| r.0 == i - 1));
         let block = self.block(i - 1)?;
-        Ok(block
+        let result = block
             .binary_search_by(|r| r.0.as_slice().cmp(key))
             .ok()
-            .map(|p| block[p].1.clone()))
+            .map(|p| block[p].1.clone());
+        if result.is_none() {
+            stats.false_positives += 1;
+        }
+        Ok(result)
     }
     pub fn all(&mut self) -> io::Result<Vec<Row>> {
         let mut out = vec![];
