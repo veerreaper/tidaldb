@@ -97,3 +97,31 @@ pub fn read(r: &mut impl Read) -> io::Result<Vec<u8>> {
     }
     Ok(data)
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fuzz_prefix_decoder() {
+        let fixture = rows(&[
+            (b"prefix-a".to_vec(), Some(b"data".to_vec())),
+            (b"prefix-b".to_vec(), None),
+        ])
+        .unwrap();
+        let mut seed = 19_u64;
+        for n in 0..50_000 {
+            let mut input = fixture.clone();
+            for _ in 0..=n % 9 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let index = (seed >> 32) as usize % input.len();
+                input[index] ^= seed as u8;
+            }
+            if n % 3 == 0 {
+                input.truncate(seed as usize % input.len())
+            }
+            if let Ok(parsed) = decode(&input) {
+                let canonical = rows(&parsed).unwrap();
+                assert_eq!(decode(&canonical).unwrap(), parsed);
+            }
+        }
+    }
+}
