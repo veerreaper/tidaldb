@@ -18,6 +18,14 @@ impl Default for Mem {
     }
 }
 impl Mem {
+    pub fn range<'a>(&'a self, start: &[u8], end: &'a [u8]) -> impl Iterator<Item = &'a Row> {
+        let mut i = self.before(start)[0];
+        std::iter::from_fn(move || {
+            i = self.nodes[i].next[0];
+            (i != 0 && self.nodes[i].row.0.as_slice() < end).then(|| &self.nodes[i].row)
+        })
+        .fuse()
+    }
     fn before(&self, key: &[u8]) -> [usize; HEIGHT] {
         let mut path = [0; HEIGHT];
         let mut i = 0;

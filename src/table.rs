@@ -1,4 +1,5 @@
 use crate::codec::*;
+use crate::compression::Codecs;
 use std::{
     collections::VecDeque,
     fs::{File, OpenOptions},
@@ -11,6 +12,8 @@ fn positions(key: &[u8]) -> impl Iterator<Item = usize> {
     (0..5).map(move |n| hash.rotate_left(n * 6) as usize % (8 * BLOOM))
 }
 pub struct Table {
+    codecs: Codecs,
+    tagged: bool,
     pub path: std::path::PathBuf,
     pub seq: u64,
     file: File,
@@ -19,10 +22,13 @@ pub struct Table {
     cache: VecDeque<(usize, Vec<Row>)>,
 }
 impl Table {
-    pub fn create(path: &Path, seq: u64, entries: &[Row]) -> io::Result<()> {
-        Self::write_table(path, seq, entries, false)
-    }
-    pub fn write_table(path: &Path, seq: u64, entries: &[Row], throttle: bool) -> io::Result<()> {
+    pub fn write_table(
+        path: &Path,
+        seq: u64,
+        entries: &[Row],
+        throttle: bool,
+        codecs: &Codecs,
+    ) -> io::Result<()> {
         let tmp = path.with_extension("partial");
         let mut file = OpenOptions::new()
             .create(true)
@@ -56,7 +62,7 @@ impl Table {
             put(&mut index, key.len())?;
             index.extend(key);
             index.extend(file.stream_position()?.to_le_bytes());
-            file.write_all(&frame(&rows(&entries[start..end])?)?)?;
+            file.write_all(&frame(&codecs.pack(rows(&entries[start..end])?)?)?)?;
             budget += size;
             if throttle && budget >= 65536 {
                 std::thread::sleep(std::time::Duration::from_millis(2));
@@ -68,7 +74,11 @@ impl Table {
         file.write_all(&frame(&index)?)?;
         let mut footer = offset.to_le_bytes().to_vec();
         footer.extend(seq.to_le_bytes());
-        footer.extend(b"TIDAL001");
+        footer.extend(if codecs.legacy() {
+            b"TIDAL001"
+        } else {
+            b"TIDAL002"
+        });
         footer.extend(crc(&footer).to_le_bytes());
         file.write_all(&footer)?;
         file.sync_all()?;
@@ -78,12 +88,13 @@ impl Table {
         File::open(path.parent().unwrap())?.sync_all()?;
         Ok(())
     }
-    pub fn open(path: &Path) -> io::Result<Self> {
+    pub fn open(path: &Path, codecs: &Codecs) -> io::Result<Self> {
         let mut file = File::open(path)?;
         let footer = file.seek(SeekFrom::End(-28))?;
         let mut buf = [0; 28];
         file.read_exact(&mut buf)?;
-        if &buf[16..24] != b"TIDAL001" || crc(&buf[..24]).to_le_bytes() != buf[24..] {
+        let tagged = &buf[16..24] == b"TIDAL002";
+        if (!tagged && &buf[16..24] != b"TIDAL001") || crc(&buf[..24]).to_le_bytes() != buf[24..] {
             return Err(bad());
         }
         let offset = u64::from_le_bytes(buf[..8].try_into().unwrap());
@@ -112,6 +123,8 @@ impl Table {
             return Err(bad());
         }
         Ok(Self {
+            tagged,
+            codecs: codecs.clone(),
             path: path.to_owned(),
             seq,
             file,
@@ -125,7 +138,12 @@ impl Table {
             self.cache.remove(p).unwrap().1
         } else {
             self.file.seek(SeekFrom::Start(self.index[i].1))?;
-            let rows = decode(&read(&mut self.file)?)?;
+            let data = read(&mut self.file)?;
+            let rows = if self.tagged {
+                decode(&self.codecs.unpack(&data)?)?
+            } else {
+                decode(&data)?
+            };
             if rows.first().map(|r| &r.0) != Some(&self.index[i].0)
                 || rows.windows(2).any(|w| w[0].0 >= w[1].0)
             {
@@ -157,5 +175,24 @@ impl Table {
             out.extend_from_slice(self.block(i)?)
         }
         Ok(out)
+    }
+    pub fn range(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+        values: &mut std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    ) -> io::Result<()> {
+        let first = self
+            .index
+            .partition_point(|r| r.0.as_slice() <= start)
+            .saturating_sub(1);
+        let limit = self.index.partition_point(|r| r.0.as_slice() < end);
+        for i in first..limit {
+            let block = self.block(i)?;
+            let left = block.partition_point(|r| r.0.as_slice() < start);
+            let right = block.partition_point(|r| r.0.as_slice() < end);
+            values.extend(block[left..right].iter().cloned());
+        }
+        Ok(())
     }
 }

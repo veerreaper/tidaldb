@@ -57,4 +57,20 @@ Run `TIDAL_KILLS=2000 cargo test --locked --release --test crash` in a POSIX she
 
 ## Limits and roadmap
 
-Development build. Use disposable data. Flush is explicit and synchronous. Four L0 files trigger a background merge with L1. The worker materializes the merged data in memory and rewrites all of L1. Each table holds its own file handle and cache. Batch and table index sizes are bounded. Pluggable compression, the live explorer and measured side-by-side engine benchmarks are pending. See [storage details](docs/storage.md) and [security notes](SECURITY.md).
+Development build. Use disposable data. Flush is explicit and synchronous. Four L0 files trigger a background merge with L1. The worker materializes the merged data in memory and rewrites all of L1. Each table holds its own file handle and cache. Batch and table index sizes are bounded. The live explorer remains pending. See [storage details](docs/storage.md) and [security notes](SECURITY.md).
+
+Use `db.scan(start, end)?` for a bounded range on the current view. For repeated queries against one fixed sequence, take a snapshot once. The [SQLite comparison](benchmarks/README.md) includes both paths and the complete workload.
+
+### Compression
+
+```rust
+use tidaldb::{Db, SyncPolicy, compression::Codecs};
+fn main() -> std::io::Result<()> {
+    let mut codecs = Codecs::default();
+    codecs.select(1)?;
+    let _db = Db::open_with_codecs("example-data", SyncPolicy::Always, codecs)?;
+    Ok(())
+}
+```
+
+ID 0 writes the original TIDAL001 format. ID 1 enables run-length coding in TIDAL002 with a raw fallback when compression would expand a block. Current readers support both versions. Older readers cannot open TIDAL002. Register a custom `BlockCodec` with a unique stable ID on every open if your files use it. The writer checks round trips before storing compressed data. Missing codecs return an error when a compressed block is read.

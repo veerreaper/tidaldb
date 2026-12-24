@@ -1,6 +1,8 @@
 //! Embedded single-writer LSM store with atomic batches.
 mod codec;
 mod compaction;
+pub mod compression;
+use compression::Codecs;
 mod mem;
 mod table;
 pub use codec::Row;
@@ -21,6 +23,7 @@ pub enum SyncPolicy {
     Os,
 }
 pub struct Db {
+    codecs: Codecs,
     root: PathBuf,
     wal: File,
     seq: u64,
@@ -45,6 +48,13 @@ impl Snapshot {
 }
 impl Db {
     pub fn open(path: impl AsRef<Path>, policy: SyncPolicy) -> io::Result<Self> {
+        Self::open_with_codecs(path, policy, Codecs::default())
+    }
+    pub fn open_with_codecs(
+        path: impl AsRef<Path>,
+        policy: SyncPolicy,
+        codecs: Codecs,
+    ) -> io::Result<Self> {
         if matches!(policy, SyncPolicy::Every(0)) {
             return Err(bad());
         }
@@ -63,7 +73,7 @@ impl Db {
         for file in fs::read_dir(&root)? {
             let path = file?.path();
             if path.extension().is_some_and(|s| s == "sst") {
-                tables.push(Table::open(&path)?);
+                tables.push(Table::open(&path, &codecs)?);
             }
         }
         tables.sort_by_key(|t| t.seq);
@@ -106,6 +116,7 @@ impl Db {
             pending: 0,
             failed: false,
             worker: None,
+            codecs,
         })
     }
     fn healthy(&self) -> io::Result<()> {
@@ -165,6 +176,22 @@ impl Db {
         }
         Ok(None)
     }
+    /// Materialize only the requested half-open range, newest value wins.
+    pub fn scan(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+    ) -> io::Result<impl Iterator<Item = (Vec<u8>, Vec<u8>)> + use<>> {
+        self.healthy()?;
+        let mut values = BTreeMap::new();
+        if start < end {
+            for table in &mut self.tables {
+                table.range(start, end, &mut values)?;
+            }
+            values.extend(self.mem.range(start, end).cloned());
+        }
+        Ok(values.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))))
+    }
     pub fn snapshot(&mut self) -> io::Result<Snapshot> {
         self.healthy()?;
         let mut values = BTreeMap::new();
@@ -189,8 +216,8 @@ impl Db {
         }
         let path = self.root.join(format!("{:020}.sst", self.seq));
         self.failed = true;
-        Table::create(&path, self.seq, &entries)?;
-        self.tables.push(Table::open(&path)?);
+        Table::write_table(&path, self.seq, &entries, false, &self.codecs)?;
+        self.tables.push(Table::open(&path, &self.codecs)?);
         self.wal.set_len(0)?;
         self.wal.rewind()?;
         self.wal.sync_all()?;

@@ -48,20 +48,21 @@ impl Db {
         let seq = self.tables.last().unwrap().seq;
         let output = self.root.join(format!("L1-{seq:020}.sst"));
         let paths: Vec<_> = self.tables.iter().map(|t| t.path.clone()).collect();
+        let codecs = self.codecs.clone();
         self.worker = Some(
             thread::Builder::new()
                 .name("tidal-merge".into())
                 .spawn(move || {
                     let mut merged = BTreeMap::new();
                     for path in paths {
-                        let mut table = Table::open(&path)?;
+                        let mut table = Table::open(&path, &codecs)?;
                         merged.extend(table.all()?);
                         thread::yield_now();
                     }
                     // Preserve deletions even if all keys have been removed.
                     let entries: Vec<_> = merged.into_iter().collect();
-                    Table::write_table(&output, seq, &entries, true)?;
-                    let mut table = Table::open(&output)?;
+                    Table::write_table(&output, seq, &entries, true, &codecs)?;
+                    let mut table = Table::open(&output, &codecs)?;
                     if table.all()? != entries {
                         return Err(bad());
                     }

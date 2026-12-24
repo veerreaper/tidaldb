@@ -61,6 +61,12 @@ fn model() {
             let snapshot = db.snapshot().unwrap();
             assert_eq!(snapshot.sequence, i);
             assert!(snapshot.scan(vec![], vec![255]).eq(model.iter()));
+            for (a, b) in [(0, 512), (99, 99), (101, 163), (444, 499), (500, 600)] {
+                let start = format!("shared-prefix-{a:04}").into_bytes();
+                let end = format!("shared-prefix-{b:04}").into_bytes();
+                let range = db.scan(&start, &end).unwrap();
+                assert!(range.eq(model.range(start..end).map(|(k, v)| (k.clone(), v.clone()))));
+            }
             for k in 0..512 {
                 let key = format!("shared-prefix-{k:04}").into_bytes();
                 assert_eq!(db.get(&key).unwrap().as_ref(), model.get(&key));
