@@ -94,7 +94,9 @@ impl Db {
 }
 impl Drop for Db {
     fn drop(&mut self) {
-        // Keep the WAL lock until the worker no longer accesses this directory.
+        if let Some(f) = self.frozen.take() {
+            let _ = f.worker.join();
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }

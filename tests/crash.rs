@@ -13,7 +13,9 @@ fn crash_recovery() {
             db.put(&i.to_be_bytes(), &i.to_le_bytes()).unwrap();
             println!("ACK {i}");
             std::io::stdout().flush().unwrap();
-            if i % 3 == 0 {
+            if i % 6 == 3 {
+                db.start_flush().unwrap();
+            } else if i % 6 == 0 {
                 db.flush().unwrap()
             }
         }
@@ -32,7 +34,7 @@ fn crash_recovery() {
             .unwrap();
         let mut ack = 0;
         let mut output = BufReader::new(child.stdout.take().unwrap());
-        // At 12 writes the fourth flush triggers an L1 merge.
+        // Alternate background and explicit flush barriers across the kill points.
         let target = 1 + seed.wrapping_mul(2654435761) % 37;
         let mut line = String::new();
         while output.read_line(&mut line).unwrap() > 0 {

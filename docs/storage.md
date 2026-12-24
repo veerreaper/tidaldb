@@ -15,3 +15,9 @@ All integers use little endian. A frame has a 32-bit length, CRC32 of that lengt
 The skip list keeps the last version of each key. A flush writes a partial file, syncs it and renames it before resetting the WAL. Unix builds sync the directory after rename. Directory durability on Windows is unverified. Tables have independent prefix-compressed blocks, a checksummed index containing a Bloom filter and first-key offsets, and a checksummed footer containing the index offset, sequence and TIDAL001 marker.
 
 Recovery opens sorted tables and ignores WAL batches covered by the most recent table. Incomplete final records are truncated. Checksum mismatches stop opening. Reopen after any storage error. Always requests a file sync before each batch acknowledgment. Every(n) syncs each nth batch. Os leaves scheduling to the operating system. The latter two can lose acknowledged writes on power failure.
+
+### Why a background flush keeps the log
+
+start_flush moves the active skip list into shared immutable storage. A worker publishes that generation as an SSTable while new writes append to the same WAL. Reads search the active list first, then the frozen generation, then tables in reverse order. Range scans and snapshots overlay the same generations in oldest-to-newest order.
+
+finish_flush waits for publication. It clears the log only when no newer in-memory writes exist. Otherwise recovery skips frames through the highest published sequence and replays newer batches. Explicit flush drains the worker and publishes the current generation before truncation. The next write after 8 MiB of active log data triggers automatic maintenance. At this checkpoint, a WAL at least 64 MiB forces a synchronous barrier. These are soft thresholds. Skip-list overhead, entry copies and background merge allocations are additional. I/O failures can require reopening the database.

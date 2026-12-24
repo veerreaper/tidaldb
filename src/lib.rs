@@ -3,6 +3,7 @@ mod codec;
 mod compaction;
 pub mod compression;
 use compression::Codecs;
+mod flush;
 mod mem;
 mod table;
 pub use codec::Row;
@@ -29,6 +30,8 @@ pub struct Db {
     wal: File,
     seq: u64,
     mem: Mem,
+    frozen: Option<flush::Frozen>,
+    active_bytes: u64,
     tables: Vec<Table>,
     policy: SyncPolicy,
     pending: usize,
@@ -151,6 +154,8 @@ impl Db {
             wal,
             seq,
             mem,
+            frozen: None,
+            active_bytes: size,
             tables,
             policy,
             pending: 0,
@@ -169,6 +174,7 @@ impl Db {
     }
     pub fn batch(&mut self, batch: Vec<Row>) -> io::Result<u64> {
         self.healthy()?;
+        self.maintain()?;
         if batch.is_empty()
             || batch
                 .iter()
@@ -193,6 +199,7 @@ impl Db {
             self.pending = 0;
         }
         self.metrics.written_bytes += record.len() as u64;
+        self.active_bytes += record.len() as u64;
         for row in batch {
             self.metrics.logical_bytes += (row.0.len() + row.1.as_ref().map_or(0, Vec::len)) as u64;
             self.mem.insert(row)
@@ -211,6 +218,9 @@ impl Db {
         self.healthy()?;
         self.metrics.reads += 1;
         if let Some(v) = self.mem.get(key) {
+            return Ok(v.clone());
+        }
+        if let Some(v) = self.frozen.as_ref().and_then(|f| f.memory.get(key)) {
             return Ok(v.clone());
         }
         for table in self.tables.iter_mut().rev() {
@@ -232,6 +242,9 @@ impl Db {
             for table in &mut self.tables {
                 table.range(start, end, &mut values)?;
             }
+            if let Some(f) = &self.frozen {
+                values.extend(f.memory.range(start, end).cloned());
+            }
             values.extend(self.mem.range(start, end).cloned());
         }
         Ok(values.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))))
@@ -241,6 +254,9 @@ impl Db {
         let mut values = BTreeMap::new();
         for table in &mut self.tables {
             values.extend(table.all()?)
+        }
+        if let Some(f) = &self.frozen {
+            values.extend(f.memory.iter().cloned());
         }
         values.extend(self.mem.iter().cloned());
         Ok(Snapshot {
@@ -253,6 +269,7 @@ impl Db {
     }
     pub fn flush(&mut self) -> io::Result<()> {
         self.healthy()?;
+        self.finish_flush()?;
         self.poll_compaction()?;
         let entries: Vec<_> = self.mem.iter().cloned().collect();
         if entries.is_empty() {
@@ -267,6 +284,7 @@ impl Db {
         self.wal.rewind()?;
         self.wal.sync_all()?;
         self.pending = 0;
+        self.active_bytes = 0;
         self.mem = Mem::default();
         self.failed = false;
         if self
