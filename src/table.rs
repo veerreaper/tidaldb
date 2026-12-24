@@ -11,6 +11,7 @@ fn positions(key: &[u8]) -> impl Iterator<Item = usize> {
     (0..5).map(move |n| hash.rotate_left(n * 6) as usize % (8 * BLOOM))
 }
 pub struct Table {
+    pub path: std::path::PathBuf,
     pub seq: u64,
     file: File,
     index: Vec<(Vec<u8>, u64)>,
@@ -19,6 +20,9 @@ pub struct Table {
 }
 impl Table {
     pub fn create(path: &Path, seq: u64, entries: &[Row]) -> io::Result<()> {
+        Self::write_table(path, seq, entries, false)
+    }
+    pub fn write_table(path: &Path, seq: u64, entries: &[Row], throttle: bool) -> io::Result<()> {
         let tmp = path.with_extension("partial");
         let mut file = OpenOptions::new()
             .create(true)
@@ -32,6 +36,7 @@ impl Table {
             }
         }
         let mut start = 0;
+        let mut budget = 0;
         while start < entries.len() {
             let mut end = start;
             let mut size = 0;
@@ -52,6 +57,11 @@ impl Table {
             index.extend(key);
             index.extend(file.stream_position()?.to_le_bytes());
             file.write_all(&frame(&rows(&entries[start..end])?)?)?;
+            budget += size;
+            if throttle && budget >= 65536 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                budget = 0;
+            }
             start = end;
         }
         let offset = file.stream_position()?;
@@ -102,6 +112,7 @@ impl Table {
             return Err(bad());
         }
         Ok(Self {
+            path: path.to_owned(),
             seq,
             file,
             index,

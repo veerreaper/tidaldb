@@ -1,5 +1,6 @@
 //! Embedded single-writer LSM store with atomic batches.
 mod codec;
+mod compaction;
 mod mem;
 mod table;
 pub use codec::Row;
@@ -28,6 +29,7 @@ pub struct Db {
     policy: SyncPolicy,
     pending: usize,
     failed: bool,
+    worker: Option<std::thread::JoinHandle<io::Result<Table>>>,
 }
 pub struct Snapshot {
     pub sequence: u64,
@@ -65,6 +67,7 @@ impl Db {
             }
         }
         tables.sort_by_key(|t| t.seq);
+        compaction::recover(&mut tables)?;
         let mut seq = tables.last().map_or(0, |t| t.seq);
         let mut mem = Mem::default();
         let size = wal.metadata()?.len();
@@ -102,6 +105,7 @@ impl Db {
             policy,
             pending: 0,
             failed: false,
+            worker: None,
         })
     }
     fn healthy(&self) -> io::Result<()> {
@@ -178,6 +182,7 @@ impl Db {
     }
     pub fn flush(&mut self) -> io::Result<()> {
         self.healthy()?;
+        self.poll_compaction()?;
         let entries: Vec<_> = self.mem.iter().cloned().collect();
         if entries.is_empty() {
             return Ok(());
@@ -192,6 +197,15 @@ impl Db {
         self.pending = 0;
         self.mem = Mem::default();
         self.failed = false;
+        if self
+            .tables
+            .iter()
+            .filter(|t| !compaction::level_one(t))
+            .count()
+            >= 4
+        {
+            self.start_compaction()?;
+        }
         Ok(())
     }
 }
