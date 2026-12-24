@@ -1,5 +1,8 @@
 # TidalDB
 
+![tidaldb local demo](docs/demo.gif)
+
+
 An experimental embedded Rust database with crash recovery and inspectable sorted tables.
 
 [![CI](https://github.com/veerreaper/tidaldb/actions/workflows/ci.yml/badge.svg)](https://github.com/veerreaper/tidaldb/actions/workflows/ci.yml)
