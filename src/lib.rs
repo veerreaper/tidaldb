@@ -1,0 +1,197 @@
+//! Embedded single-writer LSM store with atomic batches.
+mod codec;
+mod mem;
+mod table;
+pub use codec::Row;
+use codec::*;
+use mem::Mem;
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{self, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+use table::Table;
+
+#[derive(Clone, Copy)]
+pub enum SyncPolicy {
+    Always,
+    Every(usize),
+    Os,
+}
+pub struct Db {
+    root: PathBuf,
+    wal: File,
+    seq: u64,
+    mem: Mem,
+    tables: Vec<Table>,
+    policy: SyncPolicy,
+    pending: usize,
+    failed: bool,
+}
+pub struct Snapshot {
+    pub sequence: u64,
+    values: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+impl Snapshot {
+    pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
+        self.values.get(key).map(Vec::as_slice)
+    }
+    pub fn scan(&self, start: Vec<u8>, end: Vec<u8>) -> impl Iterator<Item = (&Vec<u8>, &Vec<u8>)> {
+        self.values.range(start.clone()..end.max(start))
+    }
+}
+impl Db {
+    pub fn open(path: impl AsRef<Path>, policy: SyncPolicy) -> io::Result<Self> {
+        if matches!(policy, SyncPolicy::Every(0)) {
+            return Err(bad());
+        }
+        let root = path.as_ref().to_owned();
+        fs::create_dir_all(&root)?;
+        let mut wal = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("active.wal"))?;
+        wal.try_lock().map_err(io::Error::other)?;
+        #[cfg(unix)]
+        File::open(&root)?.sync_all()?;
+        let mut tables = vec![];
+        for file in fs::read_dir(&root)? {
+            let path = file?.path();
+            if path.extension().is_some_and(|s| s == "sst") {
+                tables.push(Table::open(&path)?);
+            }
+        }
+        tables.sort_by_key(|t| t.seq);
+        let mut seq = tables.last().map_or(0, |t| t.seq);
+        let mut mem = Mem::default();
+        let size = wal.metadata()?.len();
+        while wal.stream_position()? < size {
+            let pos = wal.stream_position()?;
+            let record = match read(&mut wal) {
+                Ok(v) => v,
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    wal.set_len(pos)?;
+                    wal.seek(SeekFrom::Start(pos))?;
+                    wal.sync_all()?;
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
+            let mut bytes = record.as_slice();
+            let id = u64::from_le_bytes(take(&mut bytes, 8)?.try_into().unwrap());
+            if id <= seq {
+                continue;
+            }
+            if seq.checked_add(1) != Some(id) || bytes.is_empty() {
+                return Err(bad());
+            }
+            for row in decode(bytes)? {
+                mem.insert(row)
+            }
+            seq = id;
+        }
+        Ok(Self {
+            root,
+            wal,
+            seq,
+            mem,
+            tables,
+            policy,
+            pending: 0,
+            failed: false,
+        })
+    }
+    fn healthy(&self) -> io::Result<()> {
+        if self.failed {
+            Err(io::Error::other("reopen after storage failure"))
+        } else {
+            Ok(())
+        }
+    }
+    pub fn batch(&mut self, batch: Vec<Row>) -> io::Result<u64> {
+        self.healthy()?;
+        if batch.is_empty()
+            || batch
+                .iter()
+                .try_fold(0usize, |n, (k, v)| {
+                    n.checked_add(13 + k.len() + v.as_ref().map_or(0, Vec::len))
+                })
+                .is_none_or(|n| n > MAX)
+        {
+            return Err(bad());
+        }
+        let id = self.seq.checked_add(1).ok_or_else(bad)?;
+        let mut data = id.to_le_bytes().to_vec();
+        data.extend(rows(&batch)?);
+        let record = frame(&data)?;
+        self.failed = true;
+        self.wal.write_all(&record)?;
+        self.pending += 1;
+        if matches!(self.policy, SyncPolicy::Always)
+            || matches!(self.policy,SyncPolicy::Every(n) if self.pending>=n)
+        {
+            self.wal.sync_all()?;
+            self.pending = 0;
+        }
+        for row in batch {
+            self.mem.insert(row)
+        }
+        self.seq = id;
+        self.failed = false;
+        Ok(id)
+    }
+    pub fn put(&mut self, k: &[u8], v: &[u8]) -> io::Result<u64> {
+        self.batch(vec![(k.to_vec(), Some(v.to_vec()))])
+    }
+    pub fn delete(&mut self, k: &[u8]) -> io::Result<u64> {
+        self.batch(vec![(k.to_vec(), None)])
+    }
+    pub fn get(&mut self, key: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        self.healthy()?;
+        if let Some(v) = self.mem.get(key) {
+            return Ok(v.clone());
+        }
+        for table in self.tables.iter_mut().rev() {
+            if let Some(v) = table.get(key)? {
+                return Ok(v);
+            }
+        }
+        Ok(None)
+    }
+    pub fn snapshot(&mut self) -> io::Result<Snapshot> {
+        self.healthy()?;
+        let mut values = BTreeMap::new();
+        for table in &mut self.tables {
+            values.extend(table.all()?)
+        }
+        values.extend(self.mem.iter().cloned());
+        Ok(Snapshot {
+            sequence: self.seq,
+            values: values
+                .into_iter()
+                .filter_map(|(k, v)| v.map(|v| (k, v)))
+                .collect(),
+        })
+    }
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.healthy()?;
+        let entries: Vec<_> = self.mem.iter().cloned().collect();
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let path = self.root.join(format!("{:020}.sst", self.seq));
+        self.failed = true;
+        Table::create(&path, self.seq, &entries)?;
+        self.tables.push(Table::open(&path)?);
+        self.wal.set_len(0)?;
+        self.wal.rewind()?;
+        self.wal.sync_all()?;
+        self.pending = 0;
+        self.mem = Mem::default();
+        self.failed = false;
+        Ok(())
+    }
+}

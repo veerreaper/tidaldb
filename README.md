@@ -1,0 +1,58 @@
+# TidalDB
+
+An experimental embedded Rust database with crash recovery and inspectable sorted tables.
+
+[![CI](https://github.com/veerreaper/tidaldb/actions/workflows/ci.yml/badge.svg)](https://github.com/veerreaper/tidaldb/actions/workflows/ci.yml)
+
+An interrupted batch can leave an application with half an update. TidalDB records each batch as one checksummed record before publishing its changes. A snapshot keeps a consistent view for a reader while later writes arrive.
+
+## Quickstart
+
+Use Rust 1.97.0.
+
+```sh
+git clone https://github.com/veerreaper/tidaldb.git
+cd tidaldb
+make dev
+make test
+```
+
+On Windows without Make, use `cargo build --locked` and `cargo test --locked --release`.
+
+```rust
+use tidaldb::{Db, SyncPolicy};
+fn main() -> std::io::Result<()> {
+    let mut db = Db::open("example-data", SyncPolicy::Always)?;
+    db.put(b"city", b"Delhi")?;
+    let before = db.snapshot()?;
+    db.delete(b"city")?;
+    db.flush()?;
+    assert_eq!(before.get(b"city"), Some(&b"Delhi"[..]));
+    assert_eq!(db.get(b"city")?, None);
+    Ok(())
+}
+```
+
+## Storage path
+
+```mermaid
+flowchart LR
+  Batch --> WAL[Checksummed write-ahead log]
+  WAL --> Mem[Skip list]
+  Mem -->|flush| Tables[Immutable sorted tables]
+  Get --> Mem
+  Get --> Filter[Bloom filter]
+  Filter --> Index[First keys and block offsets]
+  Index --> Cache[LRU block cache]
+  Cache --> Tables
+```
+
+Use a dedicated directory per database. `batch` takes key/value pairs with None for deletion. GET checks memory and then newest tables first. Snapshots materialize the full map at a sequence number, trading memory for simple isolation. Scan bounds are inclusive at the start and exclusive at the end.
+
+## Recovery evidence
+
+Run `TIDAL_KILLS=2000 cargo test --locked --release --test crash` in a POSIX shell. In PowerShell set `$env:TIDAL_KILLS='2000'` first. The test kills a child writer at varying points, reopens its database and compares all observed acknowledgments with recovered values. The initial local Windows run passed 2,000 process kills with Always sync. This leaves power-loss behavior unverified. The model test checks 5,000 randomized changes against a BTreeMap across flushes and reopens. A separate test truncates the final batch at every byte boundary and checks that payload corruption raises an error.
+
+## Limits and roadmap
+
+Development build. Use disposable data. Flush is explicit and synchronous. Older tables accumulate until leveled background compaction is implemented. Each table holds its own file handle and cache. Batch and table index sizes are bounded. Pluggable compression, the live explorer, fuzzing and sanitizer coverage, and measured side-by-side engine benchmarks are pending. See [storage details](docs/storage.md) and [security notes](SECURITY.md).
